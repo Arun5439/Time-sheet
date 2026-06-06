@@ -1,0 +1,770 @@
+# app.py
+import streamlit as st
+import pandas as pd
+import matplotlib.pyplot as plt
+import numpy as np
+from pathlib import Path
+import re
+import json
+from datetime import datetime
+import calendar
+import warnings
+warnings.filterwarnings('ignore')
+
+# Page config
+st.set_page_config(
+    page_title="Timesheet Dashboard",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# Custom CSS for better styling
+st.markdown("""
+    <style>
+    .main-header {
+        background-color: #2c3e50;
+        padding: 1rem;
+        border-radius: 10px;
+        margin-bottom: 2rem;
+    }
+    .metric-card {
+        background-color: #f0f2f5;
+        padding: 1rem;
+        border-radius: 10px;
+        text-align: center;
+    }
+    </style>
+""", unsafe_allow_html=True)
+
+def format_currency(val):
+    """Format currency with Indian numbering system"""
+    val = int(round(val))
+    if val < 0:
+        return f"-₹{abs(val):,}"
+    
+    s = str(val)
+    s = s.replace(',', '')
+    
+    if len(s) <= 3:
+        return f"₹{s}"
+    else:
+        last_three = s[-3:]
+        remaining = s[:-3]
+        if remaining:
+            remaining_groups = []
+            while remaining:
+                remaining_groups.insert(0, remaining[-2:])
+                remaining = remaining[:-2]
+            formatted = ",".join(remaining_groups) + "," + last_three
+        else:
+            formatted = last_three
+        return f"₹{formatted}"
+
+class TimesheetWebApp:
+    def __init__(self):
+        self.initialize_session_state()
+        
+    def initialize_session_state(self):
+        """Initialize session state variables"""
+        if 'timesheet_data' not in st.session_state:
+            st.session_state.timesheet_data = None
+        if 'all_records' not in st.session_state:
+            st.session_state.all_records = []
+        if 'available_months' not in st.session_state:
+            st.session_state.available_months = []
+        if 'monthly_employee_salaries' not in st.session_state:
+            st.session_state.monthly_employee_salaries = {}
+        if 'project_client_map' not in st.session_state:
+            st.session_state.project_client_map = {}
+        if 'project_mode_map' not in st.session_state:
+            st.session_state.project_mode_map = {}
+        if 'employee_work_location' not in st.session_state:
+            st.session_state.employee_work_location = {}
+        if 'all_projects_from_list' not in st.session_state:
+            st.session_state.all_projects_from_list = []
+        if 'all_clients' not in st.session_state:
+            st.session_state.all_clients = []
+        if 'all_modes' not in st.session_state:
+            st.session_state.all_modes = []
+        if 'all_work_locations' not in st.session_state:
+            st.session_state.all_work_locations = []
+        if 'all_employees_from_details' not in st.session_state:
+            st.session_state.all_employees_from_details = []
+        if 'selected_projects' not in st.session_state:
+            st.session_state.selected_projects = []
+        if 'selected_employees' not in st.session_state:
+            st.session_state.selected_employees = []
+        if 'selected_months' not in st.session_state:
+            st.session_state.selected_months = []
+        if 'selected_work_locations' not in st.session_state:
+            st.session_state.selected_work_locations = []
+        if 'selected_clients' not in st.session_state:
+            st.session_state.selected_clients = []
+        if 'selected_modes' not in st.session_state:
+            st.session_state.selected_modes = []
+        if 'show_expenditure' not in st.session_state:
+            st.session_state.show_expenditure = False
+        if 'excel_file' not in st.session_state:
+            st.session_state.excel_file = None
+        if 'view_type' not in st.session_state:
+            st.session_state.view_type = 'Project-wise'
+        if 'display_unit' not in st.session_state:
+            st.session_state.display_unit = 'Hours'
+            
+    def load_excel_data(self, uploaded_file):
+        """Load and process Excel file"""
+        try:
+            # Load all sheets
+            excel_file = pd.ExcelFile(uploaded_file)
+            all_sheets = excel_file.sheet_names
+            
+            # Skip non-timesheet sheets
+            skip_sheets = ['Employee Details', 'Project list', 'Summary', 'Sheet1']
+            timesheet_sheets = [s for s in all_sheets if s not in skip_sheets]
+            
+            all_records = []
+            available_months = []
+            monthly_employee_salaries = {}
+            employees_found = set()
+            projects_found = set()
+            work_locations_found = set()
+            
+            # Load employee details if available
+            if 'Employee Details' in all_sheets:
+                self.load_employee_details(excel_file)
+            
+            # Load project list if available
+            if 'Project list' in all_sheets:
+                self.load_project_list(excel_file)
+            
+            # Process each timesheet sheet
+            for sheet_name in timesheet_sheets:
+                df = pd.read_excel(uploaded_file, sheet_name=sheet_name, header=None)
+                
+                if len(df) >= 4:
+                    records = self.parse_timesheet_sheet(df, sheet_name)
+                    all_records.extend(records)
+                    available_months.append(sheet_name)
+                    
+                    for record in records:
+                        employees_found.add(record['Employee'])
+                        projects_found.add(record['Project'])
+                        work_locations_found.add(record['WorkLocation'])
+            
+            # Create dataframe
+            if all_records:
+                st.session_state.timesheet_data = pd.DataFrame(all_records)
+                st.session_state.available_months = sorted(available_months)
+                st.session_state.all_work_locations = sorted(list(work_locations_found))
+                st.session_state.employees_with_data = list(employees_found)
+                st.session_state.projects_with_data = list(projects_found)
+                
+                return True
+            return False
+            
+        except Exception as e:
+            st.error(f"Error loading file: {str(e)}")
+            return False
+    
+    def load_employee_details(self, excel_file):
+        """Load employee details from Employee Details sheet"""
+        try:
+            df_emp = pd.read_excel(excel_file, sheet_name='Employee Details', header=None)
+            
+            employees = []
+            employee_work_location = {}
+            
+            # Assuming column A (0) for employee name, column G (6) for work location
+            for row_idx in range(1, len(df_emp)):
+                emp_value = df_emp.iloc[row_idx, 0]  # Column A
+                if pd.notna(emp_value) and str(emp_value).strip():
+                    emp_name = str(emp_value).strip()
+                    if emp_name.lower() not in ['employee', 'employee name', 'name', '']:
+                        employees.append(emp_name)
+                        
+                        # Get work location from column G (index 6)
+                        location_val = df_emp.iloc[row_idx, 6] if len(df_emp.columns) > 6 else None
+                        if pd.notna(location_val):
+                            location = str(location_val).strip()
+                            employee_work_location[emp_name] = location if location else "Not Specified"
+                        else:
+                            employee_work_location[emp_name] = "Not Specified"
+            
+            st.session_state.all_employees_from_details = employees
+            st.session_state.employee_work_location = employee_work_location
+            
+        except Exception as e:
+            st.warning(f"Could not load employee details: {e}")
+    
+    def load_project_list(self, excel_file):
+        """Load project list from Project list sheet"""
+        try:
+            df_proj = pd.read_excel(excel_file, sheet_name='Project list', header=None)
+            
+            projects = []
+            project_client_map = {}
+            project_mode_map = {}
+            clients_set = set()
+            modes_set = set()
+            
+            # Assuming: Column A (0) project name, Column C (2) client, Column D (3) mode
+            for row_idx in range(1, len(df_proj)):
+                proj_value = df_proj.iloc[row_idx, 0] if len(df_proj.columns) > 0 else None
+                
+                if pd.notna(proj_value) and str(proj_value).strip():
+                    proj_name = str(proj_value).strip()
+                    if proj_name.lower() not in ['project', 'project name', 'projects', '']:
+                        projects.append(proj_name)
+                        
+                        # Get client from column C (index 2)
+                        client_value = df_proj.iloc[row_idx, 2] if len(df_proj.columns) > 2 else None
+                        client_name = str(client_value).strip() if pd.notna(client_value) else "Unassigned"
+                        project_client_map[proj_name] = client_name
+                        clients_set.add(client_name)
+                        
+                        # Get mode from column D (index 3)
+                        mode_value = df_proj.iloc[row_idx, 3] if len(df_proj.columns) > 3 else None
+                        mode_name = str(mode_value).strip() if pd.notna(mode_value) else "Uncategorized"
+                        project_mode_map[proj_name] = mode_name
+                        modes_set.add(mode_name)
+            
+            st.session_state.all_projects_from_list = projects
+            st.session_state.project_client_map = project_client_map
+            st.session_state.project_mode_map = project_mode_map
+            st.session_state.all_clients = sorted(list(clients_set))
+            st.session_state.all_modes = sorted(list(modes_set))
+            
+        except Exception as e:
+            st.warning(f"Could not load project list: {e}")
+    
+    def parse_timesheet_sheet(self, df, sheet_name):
+        """Parse timesheet data from a sheet"""
+        records = []
+        
+        # Column indices (adjust as needed for your specific format)
+        EMPLOYEE_COL = 0  # Column A
+        DATA_START_COL = 4  # Column E (index 4) - adjust as needed
+        COLUMNS_PER_DAY = 4  # Project1, Hours1, Project2, Hours2
+        
+        for row_idx in range(3, len(df)):  # Start from row 4 (index 3)
+            employee_name = df.iloc[row_idx, EMPLOYEE_COL]
+            if pd.isna(employee_name) or str(employee_name).strip() == '':
+                continue
+            
+            employee_name = str(employee_name).strip()
+            work_location = st.session_state.employee_work_location.get(employee_name, "Not Specified")
+            
+            # Process each day's data
+            for col_idx in range(DATA_START_COL, len(df.columns), COLUMNS_PER_DAY):
+                if col_idx + 1 >= len(df.columns):
+                    break
+                
+                project1 = df.iloc[row_idx, col_idx]
+                hours1 = self.safe_convert_to_float(df.iloc[row_idx, col_idx + 1])
+                
+                if COLUMNS_PER_DAY == 4:
+                    project2 = df.iloc[row_idx, col_idx + 2] if col_idx + 2 < len(df.columns) else None
+                    hours2 = self.safe_convert_to_float(df.iloc[row_idx, col_idx + 3]) if col_idx + 3 < len(df.columns) else 0
+                else:
+                    project2 = None
+                    hours2 = 0
+                
+                # Handle daily hours cap at 8
+                total_daily_hours = hours1 + hours2
+                if total_daily_hours > 8 and total_daily_hours > 0:
+                    if hours1 > 0 and hours2 > 0:
+                        ratio = hours1 / total_daily_hours
+                        hours1 = 8 * ratio
+                        hours2 = 8 * (1 - ratio)
+                    elif hours1 > 0:
+                        hours1 = 8
+                        hours2 = 0
+                    elif hours2 > 0:
+                        hours1 = 0
+                        hours2 = 8
+                
+                if hours1 > 0.01 and self.is_project_valid(project1):
+                    records.append({
+                        'Month': sheet_name,
+                        'Employee': employee_name,
+                        'Project': str(project1).strip(),
+                        'Hours': round(hours1, 2),
+                        'WorkLocation': work_location
+                    })
+                
+                if COLUMNS_PER_DAY == 4 and hours2 > 0.01 and self.is_project_valid(project2):
+                    records.append({
+                        'Month': sheet_name,
+                        'Employee': employee_name,
+                        'Project': str(project2).strip(),
+                        'Hours': round(hours2, 2),
+                        'WorkLocation': work_location
+                    })
+        
+        return records
+    
+    def safe_convert_to_float(self, value):
+        try:
+            if pd.isna(value):
+                return 0
+            if isinstance(value, str):
+                if value.strip() == '' or value.strip() == '-':
+                    return 0
+                return float(value)
+            if isinstance(value, (int, float)):
+                return float(value)
+            return 0
+        except:
+            return 0
+    
+    def is_project_valid(self, value):
+        if pd.isna(value):
+            return False
+        if isinstance(value, (int, float)):
+            return False
+        value_str = str(value).strip()
+        if value_str == '':
+            return False
+        return True
+    
+    def get_filtered_data(self):
+        """Apply filters to the data"""
+        if st.session_state.timesheet_data is None or st.session_state.timesheet_data.empty:
+            return pd.DataFrame()
+        
+        filtered_df = st.session_state.timesheet_data.copy()
+        
+        if st.session_state.selected_months:
+            filtered_df = filtered_df[filtered_df['Month'].isin(st.session_state.selected_months)]
+        
+        if st.session_state.selected_projects:
+            filtered_df = filtered_df[filtered_df['Project'].isin(st.session_state.selected_projects)]
+        
+        if st.session_state.selected_employees:
+            filtered_df = filtered_df[filtered_df['Employee'].isin(st.session_state.selected_employees)]
+        
+        if st.session_state.selected_work_locations:
+            filtered_df = filtered_df[filtered_df['WorkLocation'].isin(st.session_state.selected_work_locations)]
+        
+        if st.session_state.selected_clients:
+            client_projects = set()
+            for client in st.session_state.selected_clients:
+                for proj, cli in st.session_state.project_client_map.items():
+                    if cli == client:
+                        client_projects.add(proj)
+            if client_projects:
+                filtered_df = filtered_df[filtered_df['Project'].isin(client_projects)]
+        
+        if st.session_state.selected_modes:
+            mode_projects = set()
+            for mode in st.session_state.selected_modes:
+                for proj, mod in st.session_state.project_mode_map.items():
+                    if mod == mode:
+                        mode_projects.add(proj)
+            if mode_projects:
+                filtered_df = filtered_df[filtered_df['Project'].isin(mode_projects)]
+        
+        return filtered_df
+    
+    def get_display_value(self, hours):
+        """Convert hours to display unit"""
+        if st.session_state.display_unit == 'Days':
+            return round(hours / 8, 2)
+        else:
+            return round(hours, 2)
+    
+    def get_display_label(self):
+        return "Days" if st.session_state.display_unit == 'Days' else "Hours"
+    
+    def render_sidebar(self):
+        """Render sidebar with controls"""
+        with st.sidebar:
+            st.markdown("## 📊 Dashboard Controls")
+            
+            # File upload
+            uploaded_file = st.file_uploader(
+                "📁 Upload Timesheet Excel File",
+                type=['xlsx', 'xlsm', 'xls'],
+                help="Upload your timesheet Excel file"
+            )
+            
+            if uploaded_file is not None:
+                if st.button("🔄 Load Data", type="primary"):
+                    with st.spinner("Loading data..."):
+                        if self.load_excel_data(uploaded_file):
+                            st.session_state.excel_file = uploaded_file
+                            st.success("✅ Data loaded successfully!")
+                            st.rerun()
+                        else:
+                            st.error("Failed to load data")
+            
+            if st.session_state.timesheet_data is not None:
+                st.markdown("---")
+                st.markdown("### 🎯 Filters")
+                
+                # View type
+                view_options = ['Project-wise', 'Employee-wise', 'Month-wise', 'Client-wise', 'Mode-wise', 'Location-wise']
+                st.session_state.view_type = st.selectbox("View Type", view_options, 
+                                                          index=view_options.index(st.session_state.view_type) if st.session_state.view_type in view_options else 0)
+                
+                # Display unit
+                unit_options = ['Hours', 'Days']
+                st.session_state.display_unit = st.selectbox("Display Unit", unit_options,
+                                                              index=0 if st.session_state.display_unit == 'Hours' else 1)
+                
+                # Work locations filter
+                if st.session_state.all_work_locations:
+                    st.session_state.selected_work_locations = st.multiselect(
+                        "📍 Work Locations",
+                        st.session_state.all_work_locations,
+                        default=st.session_state.selected_work_locations
+                    )
+                
+                # Clients filter
+                if st.session_state.all_clients:
+                    st.session_state.selected_clients = st.multiselect(
+                        "🏢 Clients",
+                        st.session_state.all_clients,
+                        default=st.session_state.selected_clients
+                    )
+                
+                # Modes filter
+                if st.session_state.all_modes:
+                    st.session_state.selected_modes = st.multiselect(
+                        "🏷️ Project Modes",
+                        st.session_state.all_modes,
+                        default=st.session_state.selected_modes
+                    )
+                
+                # Projects filter
+                if st.session_state.all_projects_from_list:
+                    st.session_state.selected_projects = st.multiselect(
+                        "📁 Projects",
+                        st.session_state.all_projects_from_list,
+                        default=st.session_state.selected_projects
+                    )
+                
+                # Employees filter
+                if st.session_state.all_employees_from_details:
+                    st.session_state.selected_employees = st.multiselect(
+                        "👤 Employees",
+                        st.session_state.all_employees_from_details,
+                        default=st.session_state.selected_employees
+                    )
+                
+                # Months filter
+                if st.session_state.available_months:
+                    st.session_state.selected_months = st.multiselect(
+                        "📅 Months",
+                        st.session_state.available_months,
+                        default=st.session_state.selected_months
+                    )
+                
+                st.markdown("---")
+                
+                # Expenditure toggle
+                st.session_state.show_expenditure = st.toggle(
+                    "💰 Show Expenditure",
+                    value=st.session_state.show_expenditure
+                )
+                
+                # Clear filters button
+                if st.button("🗑️ Clear All Filters", use_container_width=True):
+                    self.clear_filters()
+                    st.rerun()
+    
+    def clear_filters(self):
+        """Clear all filters"""
+        st.session_state.selected_projects = []
+        st.session_state.selected_employees = []
+        st.session_state.selected_months = []
+        st.session_state.selected_work_locations = []
+        st.session_state.selected_clients = []
+        st.session_state.selected_modes = []
+    
+    def render_dashboard(self):
+        """Render main dashboard area"""
+        if st.session_state.timesheet_data is None or st.session_state.timesheet_data.empty:
+            st.info("👈 Please upload an Excel file and click 'Load Data' to get started")
+            return
+        
+        df = self.get_filtered_data()
+        
+        if df.empty:
+            st.warning("No data available for selected filters")
+            return
+        
+        # Display metrics
+        self.render_metrics(df)
+        
+        # Display data table
+        self.render_data_table(df)
+        
+        # Display charts
+        self.render_charts(df)
+    
+    def render_metrics(self, df):
+        """Render metric cards"""
+        col1, col2, col3, col4 = st.columns(4)
+        
+        total_hours = df['Hours'].sum()
+        total_days = total_hours / 8
+        total_projects = df['Project'].nunique()
+        total_employees = df['Employee'].nunique()
+        
+        display_value = total_days if st.session_state.display_unit == 'Days' else total_hours
+        display_label = self.get_display_label()
+        
+        with col1:
+            st.metric("Total", f"{display_value:,.1f} {display_label}")
+        
+        with col2:
+            st.metric("Projects", f"{total_projects}")
+        
+        with col3:
+            st.metric("Employees", f"{total_employees}")
+        
+        with col4:
+            if st.session_state.show_expenditure:
+                total_cost = self.calculate_total_cost(df)
+                st.metric("Total Expenditure", format_currency(total_cost))
+            else:
+                st.metric("Months", f"{len(df['Month'].unique())}")
+    
+    def calculate_total_cost(self, df):
+        """Calculate total cost for expenditure mode"""
+        # Simplified cost calculation
+        # In production, you'd integrate with salary data
+        total_hours = df['Hours'].sum()
+        # Example: ₹500 per hour average rate
+        return total_hours * 500
+    
+    def render_data_table(self, df):
+        """Render data table based on view type"""
+        st.markdown("---")
+        st.subheader("📋 Summary Report")
+        
+        if st.session_state.view_type == 'Project-wise':
+            summary = df.groupby('Project')['Hours'].sum().reset_index()
+            summary['Display'] = summary['Hours'].apply(lambda x: self.get_display_value(x))
+            
+            if st.session_state.show_expenditure:
+                summary['Cost'] = summary['Hours'].apply(lambda x: x * 500)  # Simplified
+                summary['Cost_Formatted'] = summary['Cost'].apply(format_currency)
+                display_df = summary[['Project', 'Display', 'Cost_Formatted']]
+                display_df.columns = ['Project', f'Total {self.get_display_label()}', 'Cost (₹)']
+            else:
+                display_df = summary[['Project', 'Display']]
+                display_df.columns = ['Project', f'Total {self.get_display_label()}']
+            
+            st.dataframe(display_df.sort_values('Display', ascending=False), use_container_width=True)
+            
+        elif st.session_state.view_type == 'Employee-wise':
+            summary = df.groupby('Employee')['Hours'].sum().reset_index()
+            summary['Display'] = summary['Hours'].apply(lambda x: self.get_display_value(x))
+            
+            if st.session_state.show_expenditure:
+                summary['Cost'] = summary['Hours'].apply(lambda x: x * 500)
+                summary['Cost_Formatted'] = summary['Cost'].apply(format_currency)
+                display_df = summary[['Employee', 'Display', 'Cost_Formatted']]
+                display_df.columns = ['Employee', f'Total {self.get_display_label()}', 'Cost (₹)']
+            else:
+                display_df = summary[['Employee', 'Display']]
+                display_df.columns = ['Employee', f'Total {self.get_display_label()}']
+            
+            st.dataframe(display_df.sort_values('Display', ascending=False), use_container_width=True)
+            
+        elif st.session_state.view_type == 'Month-wise':
+            # Keep month order
+            month_order = [m for m in st.session_state.available_months if m in df['Month'].unique()]
+            summary = df.groupby('Month')['Hours'].sum().reset_index()
+            summary['Display'] = summary['Hours'].apply(lambda x: self.get_display_value(x))
+            summary['Month'] = pd.Categorical(summary['Month'], categories=month_order, ordered=True)
+            summary = summary.sort_values('Month')
+            
+            if st.session_state.show_expenditure:
+                summary['Cost'] = summary['Hours'].apply(lambda x: x * 500)
+                summary['Cost_Formatted'] = summary['Cost'].apply(format_currency)
+                display_df = summary[['Month', 'Display', 'Cost_Formatted']]
+                display_df.columns = ['Month', f'Total {self.get_display_label()}', 'Cost (₹)']
+            else:
+                display_df = summary[['Month', 'Display']]
+                display_df.columns = ['Month', f'Total {self.get_display_label()}']
+            
+            st.dataframe(display_df, use_container_width=True)
+        
+        elif st.session_state.view_type == 'Client-wise':
+            client_hours = {}
+            for _, row in df.iterrows():
+                client = st.session_state.project_client_map.get(row['Project'], "Unassigned")
+                client_hours[client] = client_hours.get(client, 0) + row['Hours']
+            
+            summary = pd.DataFrame([{'Client': k, 'Hours': v} for k, v in client_hours.items()])
+            summary['Display'] = summary['Hours'].apply(lambda x: self.get_display_value(x))
+            
+            if st.session_state.show_expenditure:
+                summary['Cost'] = summary['Hours'].apply(lambda x: x * 500)
+                summary['Cost_Formatted'] = summary['Cost'].apply(format_currency)
+                display_df = summary[['Client', 'Display', 'Cost_Formatted']]
+                display_df.columns = ['Client', f'Total {self.get_display_label()}', 'Cost (₹)']
+            else:
+                display_df = summary[['Client', 'Display']]
+                display_df.columns = ['Client', f'Total {self.get_display_label()}']
+            
+            st.dataframe(display_df.sort_values('Display', ascending=False), use_container_width=True)
+        
+        elif st.session_state.view_type == 'Mode-wise':
+            mode_hours = {}
+            for _, row in df.iterrows():
+                mode = st.session_state.project_mode_map.get(row['Project'], "Uncategorized")
+                mode_hours[mode] = mode_hours.get(mode, 0) + row['Hours']
+            
+            summary = pd.DataFrame([{'Mode': k, 'Hours': v} for k, v in mode_hours.items()])
+            summary['Display'] = summary['Hours'].apply(lambda x: self.get_display_value(x))
+            
+            if st.session_state.show_expenditure:
+                summary['Cost'] = summary['Hours'].apply(lambda x: x * 500)
+                summary['Cost_Formatted'] = summary['Cost'].apply(format_currency)
+                display_df = summary[['Mode', 'Display', 'Cost_Formatted']]
+                display_df.columns = ['Mode', f'Total {self.get_display_label()}', 'Cost (₹)']
+            else:
+                display_df = summary[['Mode', 'Display']]
+                display_df.columns = ['Mode', f'Total {self.get_display_label()}']
+            
+            st.dataframe(display_df.sort_values('Display', ascending=False), use_container_width=True)
+        
+        elif st.session_state.view_type == 'Location-wise':
+            summary = df.groupby('WorkLocation')['Hours'].sum().reset_index()
+            summary['Display'] = summary['Hours'].apply(lambda x: self.get_display_value(x))
+            
+            if st.session_state.show_expenditure:
+                summary['Cost'] = summary['Hours'].apply(lambda x: x * 500)
+                summary['Cost_Formatted'] = summary['Cost'].apply(format_currency)
+                display_df = summary[['WorkLocation', 'Display', 'Cost_Formatted']]
+                display_df.columns = ['Work Location', f'Total {self.get_display_label()}', 'Cost (₹)']
+            else:
+                display_df = summary[['WorkLocation', 'Display']]
+                display_df.columns = ['Work Location', f'Total {self.get_display_label()}']
+            
+            st.dataframe(display_df.sort_values('Display', ascending=False), use_container_width=True)
+    
+    def render_charts(self, df):
+        """Render charts based on view type"""
+        st.markdown("---")
+        st.subheader("📈 Visualizations")
+        
+        col1, col2 = st.columns(2)
+        
+        # Top 10 data
+        if st.session_state.view_type == 'Project-wise':
+            top_data = df.groupby('Project')['Hours'].sum().nlargest(10)
+            chart_title = "Top 10 Projects by Hours"
+        elif st.session_state.view_type == 'Employee-wise':
+            top_data = df.groupby('Employee')['Hours'].sum().nlargest(10)
+            chart_title = "Top 10 Employees by Hours"
+        elif st.session_state.view_type == 'Month-wise':
+            month_order = [m for m in st.session_state.available_months if m in df['Month'].unique()]
+            top_data = df.groupby('Month')['Hours'].sum()
+            top_data = top_data.reindex(month_order)
+            chart_title = "Monthly Hours Trend"
+        elif st.session_state.view_type == 'Client-wise':
+            client_hours = {}
+            for _, row in df.iterrows():
+                client = st.session_state.project_client_map.get(row['Project'], "Unassigned")
+                client_hours[client] = client_hours.get(client, 0) + row['Hours']
+            top_data = pd.Series(client_hours).nlargest(10)
+            chart_title = "Top 10 Clients by Hours"
+        elif st.session_state.view_type == 'Mode-wise':
+            mode_hours = {}
+            for _, row in df.iterrows():
+                mode = st.session_state.project_mode_map.get(row['Project'], "Uncategorized")
+                mode_hours[mode] = mode_hours.get(mode, 0) + row['Hours']
+            top_data = pd.Series(mode_hours).nlargest(10)
+            chart_title = "Top 10 Modes by Hours"
+        else:  # Location-wise
+            top_data = df.groupby('WorkLocation')['Hours'].sum().nlargest(10)
+            chart_title = "Top 10 Locations by Hours"
+        
+        # Left chart - Time data
+        with col1:
+            st.markdown(f"**⏱️ {chart_title}**")
+            fig, ax = plt.subplots(figsize=(8, 5))
+            
+            if st.session_state.view_type == 'Month-wise' and len(top_data) > 0:
+                ax.plot(range(len(top_data)), top_data.values, marker='o', linewidth=2, markersize=8)
+                ax.set_xticks(range(len(top_data)))
+                ax.set_xticklabels(top_data.index, rotation=45, ha='right')
+            else:
+                bars = ax.bar(range(len(top_data)), top_data.values, color='steelblue')
+                ax.set_xticks(range(len(top_data)))
+                ax.set_xticklabels(top_data.index, rotation=45, ha='right')
+                
+                # Add value labels
+                for bar, val in zip(bars, top_data.values):
+                    if val > 0:
+                        ax.text(bar.get_x() + bar.get_width()/2, val,
+                               f'{val:.0f}', ha='center', va='bottom', fontsize=9)
+            
+            ax.set_ylabel(self.get_display_label())
+            ax.set_title(chart_title)
+            ax.grid(True, alpha=0.3)
+            plt.tight_layout()
+            st.pyplot(fig)
+            plt.close()
+        
+        # Right chart - Expenditure (if enabled)
+        if st.session_state.show_expenditure:
+            with col2:
+                st.markdown(f"**💰 Expenditure - {chart_title}**")
+                
+                # Calculate costs (simplified - use actual rates in production)
+                if st.session_state.view_type == 'Project-wise':
+                    cost_data = top_data * 500
+                elif st.session_state.view_type == 'Employee-wise':
+                    cost_data = top_data * 500
+                elif st.session_state.view_type == 'Month-wise':
+                    cost_data = top_data * 500
+                else:
+                    cost_data = top_data * 500
+                
+                fig, ax = plt.subplots(figsize=(8, 5))
+                
+                if st.session_state.view_type == 'Month-wise' and len(cost_data) > 0:
+                    ax.plot(range(len(cost_data)), cost_data.values, marker='o', linewidth=2, markersize=8, color='orange')
+                    ax.set_xticks(range(len(cost_data)))
+                    ax.set_xticklabels(cost_data.index, rotation=45, ha='right')
+                else:
+                    bars = ax.bar(range(len(cost_data)), cost_data.values, color='orange')
+                    ax.set_xticks(range(len(cost_data)))
+                    ax.set_xticklabels(cost_data.index, rotation=45, ha='right')
+                    
+                    # Add value labels
+                    for bar, val in zip(bars, cost_data.values):
+                        if val > 0:
+                            ax.text(bar.get_x() + bar.get_width()/2, val,
+                                   format_currency(val), ha='center', va='bottom', fontsize=8, rotation=90)
+                
+                ax.set_ylabel('Expenditure (₹)')
+                ax.set_title(f'Expenditure - {chart_title}')
+                ax.grid(True, alpha=0.3)
+                plt.tight_layout()
+                st.pyplot(fig)
+                plt.close()
+    
+    def run(self):
+        """Main app runner"""
+        st.markdown("""
+            <div class="main-header">
+                <h1 style="color: white; margin: 0;">📊 Timesheet Dashboard</h1>
+                <p style="color: #ecf0f1; margin: 0;">Track time, projects, and expenditures</p>
+            </div>
+        """, unsafe_allow_html=True)
+        
+        self.render_sidebar()
+        self.render_dashboard()
+
+# Run the app
+if __name__ == "__main__":
+    app = TimesheetWebApp()
+    app.run()
